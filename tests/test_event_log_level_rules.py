@@ -69,6 +69,7 @@ CASES = {
     'soft-reset-crash': ('CPU Soft Reset:            Hard Fault', 'WARNING'),
     'soft-reset-other': ('CPU Soft Reset:            Key cycle from charge fault shutdown', 'WARNING'),
     'abs-sila': ('ABS SILA reporting an error', 'WARNING'),
+    'low-chassis-isolation': ('Low Chassis Isolation', 'WARNING'),
 }
 
 UNCHANGED = (
@@ -131,3 +132,15 @@ def test_rules_do_not_widen_to_neighbouring_text():
                  'CPU Soft Reset: Brownout fault', 'Settings Read Failed',
                  'Accelerometer Selftest Failed'):
         assert event_log_level(text) == determine_log_level(text) == 'ERROR', text
+
+
+def test_low_chassis_isolation_is_a_warning():
+    # a 0x3A entry: uint32 resistance in kOhms, uint8 cell number
+    entry, = _entries(_entry(0x3A, T1, struct.pack('<IB', 42, 7)))
+    assert entry['event'] == 'Low Chassis Isolation'
+    assert entry['structured_data']['resistance_kohms'] == 42
+    assert entry['structured_data']['affected_cell_number'] == 7
+    assert entry['log_level'] == 'WARNING'
+    assert event_log_level('Low Chassis Isolation') == 'WARNING'
+    # neighbouring text keeps the keyword level
+    assert event_log_level('MBB BMS Isolation Fault') == determine_log_level('MBB BMS Isolation Fault') == 'ERROR'
