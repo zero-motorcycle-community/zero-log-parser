@@ -289,6 +289,26 @@ The parser automatically detects and structures various telemetry data types. Be
 }
 ```
 
+#### Precharge Voltages (0x3E)
+
+**Event:** `Precharge Voltages`  
+**Description:** Ten samples of the precharge curve, logged as the contactor closes (classic MBB, model year 2013 and 2014 firmware). `c_voltage_N_volts` is the controller capacitor (bus) voltage and `b_voltage_N_volts` the battery voltage during precharge, N = 1 to 10: C climbs from well below the pack to meet B. The keys keep the firmware's own letters, C and B. A pair the firmware did not fill (-100 in both values) is null.  
+**Frequency:** At contactor close, on bikes whose firmware logs it
+
+```json
+{
+  "c_voltage_1_volts": 62.937,
+  "b_voltage_1_volts": 110.687,
+  "c_voltage_2_volts": 62.937,
+  "b_voltage_2_volts": 110.687,
+  "c_voltage_3_volts": 72.375,
+  "b_voltage_3_volts": 107.687,
+  "...": "pairs 4 to 9",
+  "c_voltage_10_volts": 110.687,
+  "b_voltage_10_volts": 110.562
+}
+```
+
 #### Charger Data
 
 **Event:** `Charger 6 Charging`, `Charger 6 Stopped`  
