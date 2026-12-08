@@ -4297,6 +4297,10 @@ REV0 = 0
 REV1 = 1
 REV2 = 2
 REV3 = 3  # Ring buffer format (2024+ firmware)
+# The model field of the classic REV0 (0x27f) and REV1 (0x26C) header block:
+# 16 bytes, the model text then zero padding. Values seen run up to 5
+# characters (DSRBF, FXE11, FXS11).
+CLASSIC_MODEL_FIELD_LENGTH = 16
 REV_UNKNOWN = -1  # No legacy VIN offset validated and no ring-buffer marker found;
                   # distinct from REV0 so these files aren't silently counted as
                   # successfully-identified REV0 logs. Sorts before REV0-REV3 but
@@ -4676,6 +4680,65 @@ class LogData(object):
 
         return filtered_entries
 
+    # Classic MBB header block layouts, offsets from the block base as the
+    # standard path reads them at base 0: (VIN, serial, serial length, first
+    # run date, the a0a0a0a0 fence, Firmware rev. u16, Board rev. u16, Model).
+    SHIFTED_HEADER_LAYOUTS = (
+        (REV1, 0x252, 0x210, 13, 0x231, 0x200, 0x266, 0x268, 0x26C),
+        (REV0, 0x240, 0x200, 21, 0x220, 0x257, 0x27b, 0x27d, 0x27f),
+    )
+    _SHIFTED_DATE_RE = re.compile(r'[A-Z][a-z]{2} [ 0-9][0-9] [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2}')
+    _SHIFTED_SERIAL_RE = re.compile(r'[A-Za-z0-9_-]{8,}')
+    _SHIFTED_MODEL_RE = re.compile(r'[A-Z0-9_]{2,%d}' % (CLASSIC_MODEL_FIELD_LENGTH - 1))
+
+    @classmethod
+    def find_shifted_classic_header(cls, raw):
+        """The fields of a classic MBB header block found at a 0x100-aligned
+        base other than 0, or None. Bases are tried nearest to 0 first. A
+        block is accepted only when every neighbouring field has the shape
+        the standard layout has: the a0a0a0a0 fence, a VIN that passes the
+        check digit, a first run date, a serial number and a model. Where a
+        file holds more than one such block, all copies seen in real files
+        carry the same values."""
+        size = len(raw)
+        bases = sorted((b for b in range(-0x200, size, 0x100) if b != 0),
+                       key=lambda b: (abs(b), b < 0))
+        for base in bases:
+            for (version, vin_o, serial_o, serial_n, date_o, fence_o,
+                 firmware_o, board_o, model_o) in cls.SHIFTED_HEADER_LAYOUTS:
+                if base + min(serial_o, fence_o) < 0 or base + model_o + CLASSIC_MODEL_FIELD_LENGTH > size:
+                    continue
+                if raw[base + fence_o:base + fence_o + 4] != b'\xa0\xa0\xa0\xa0':
+                    continue
+                vin = BinaryTools.unpack_str(raw, base + vin_o, count=17)
+                if not is_valid_vin_checksum(vin):
+                    continue
+                date = BinaryTools.unpack_str(raw, base + date_o, count=20)
+                serial = BinaryTools.unpack_str(raw, base + serial_o, count=serial_n)
+                model = BinaryTools.unpack_str(raw, base + model_o, count=CLASSIC_MODEL_FIELD_LENGTH)
+                if not (cls._SHIFTED_DATE_RE.fullmatch(date)
+                        and cls._SHIFTED_SERIAL_RE.fullmatch(serial)
+                        and cls._SHIFTED_MODEL_RE.fullmatch(model)):
+                    continue
+                # The initial date of the same header image: a1a1a1a1 at
+                # base + 0x26, the date at base + 0x2a, as at base 0.
+                initial_date = None
+                if base + 0x26 >= 0 and raw[base + 0x26:base + 0x2a] == b'\xa1\xa1\xa1\xa1':
+                    initial_date = BinaryTools.unpack_str(raw, base + 0x2a, count=20)
+                    if not cls._SHIFTED_DATE_RE.fullmatch(initial_date):
+                        initial_date = None
+                return OrderedDict([
+                    ('layout', version),
+                    ('base', base),
+                    ('Serial number', serial),
+                    ('VIN', vin),
+                    ('Firmware rev.', BinaryTools.unpack('uint16', raw, base + firmware_o)),
+                    ('Board rev.', BinaryTools.unpack('uint16', raw, base + board_o)),
+                    ('Model', model),
+                    ('Initial date', initial_date),
+                ])
+        return None
+
     def get_version_and_header(self, log: LogFile):
         logger = logger_for_input(self.log_file.file_path)
         sys_info = OrderedDict()
@@ -4887,7 +4950,7 @@ class LogData(object):
                     sys_info['VIN'] = header_vin = vin_v0
                     sys_info['Firmware rev.'] = log.unpack('uint16', 0x27b)
                     sys_info['Board rev.'] = log.unpack('uint16', 0x27d)
-                    model_offset = 0x27f
+                    model_offset, model_count = 0x27f, CLASSIC_MODEL_FIELD_LENGTH
                 elif is_vin(vin_v1):
                     log_version = REV1
                     sys_info['Serial number'] = log.unpack_str(0x210, count=13)
@@ -4903,14 +4966,16 @@ class LogData(object):
                         sys_info['Board rev.'] = log.unpack('uint16', 0x268)
                     except Exception:
                         sys_info['Board rev.'] = 'Unknown'
-                    model_offset = 0x26B
+                    # 0x26B is a lead byte (0xaa, or 0x41 on board rev. 420),
+                    # not part of the model: the model starts at 0x26C.
+                    model_offset, model_count = 0x26C, CLASSIC_MODEL_FIELD_LENGTH
                 elif is_vin(vin_v2):
                     log_version = REV2
                     sys_info['Serial number'] = log.unpack_str(0x03C, count=13)
                     sys_info['VIN'] = header_vin = vin_v2
                     sys_info['Firmware rev.'] = log.unpack_str(0x06b, count=7)
                     sys_info['Board rev.'] = log.unpack_str(0x05C, count=8)
-                    model_offset = 0x019
+                    model_offset, model_count = 0x019, 3
                 else:
                     logger.warning("Unknown Log Format")
                     # Distinct sentinel, not REV0: none of the three legacy VIN
@@ -4932,15 +4997,37 @@ class LogData(object):
                     sys_info['Serial number'] = 'Unknown'
                     sys_info['Firmware rev.'] = 'Unknown'
                     sys_info['Board rev.'] = 'Unknown'
-                    model_offset = 0x27f
+                    model_offset, model_count = 0x27f, 3
 
                 name_vin = self.log_file.get_filename_vin()
                 if header_vin is None:
                     logger.warning("VIN unreadable: %s", vin_v0)
                 elif name_vin and header_vin != name_vin:
                     logger.warning("VIN mismatch: header:%s filename:%s", header_vin, name_vin)
-                sys_info['Model'] = log.unpack_str(model_offset, count=3)
+                sys_info['Model'] = log.unpack_str(model_offset, count=model_count)
                 sys_info['Initial date'] = log.unpack_str(0x2a, count=20)
+
+            # A classic MBB header block that is in the file but not at the
+            # standard offsets: the capture window starts a multiple of 0x100
+            # bytes before or after flash address 0, the header image sits
+            # near the end of a rotated capture, or a 131,072-byte file keeps
+            # the block at 0x800 (see find_shifted_classic_header). Tried only
+            # when no header VIN was found above, and never on an FST/Gen3
+            # file. Only the header fields change: log_version and the entry
+            # walk stay as they were, because the entries header's ring
+            # pointers are not adjusted for the shift.
+            if header_vin is None and not Gen2.is_fst_platform_file(log.raw()):
+                shifted = self.find_shifted_classic_header(log.raw())
+                if shifted is not None:
+                    header_vin = shifted['VIN']
+                    for key in ('Serial number', 'VIN', 'Firmware rev.', 'Board rev.', 'Model'):
+                        sys_info[key] = shifted[key]
+                    # The initial date read above (fixed 0x2a, or the first
+                    # a1a1a1a1 in the file) is replaced only when it is not a
+                    # date and the shifted header image has one.
+                    if (shifted['Initial date'] is not None
+                            and not self._SHIFTED_DATE_RE.fullmatch(sys_info.get('Initial date') or '')):
+                        sys_info['Initial date'] = shifted['Initial date']
         if len(sys_info) == 0 and (self.log_file.is_bms() or self.log_file.is_unknown()):
             # Ring buffer format (2024+ firmware) files start directly with
             # log entries, the same board-agnostic 0xb2 marker the MBB
